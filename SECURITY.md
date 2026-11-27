@@ -42,3 +42,9 @@ We follow responsible disclosure:
 - Keep reports private until a fix or mitigation is available.
 - Coordinate release notes with severity and affected scope.
 - Encourage reporters to avoid publishing exploit details before patch release.
+
+## Acknowledgements
+
+We thank the following people for responsibly disclosing security issues:
+
+- [smilerpt-star](https://github.com/smilerpt-star): unauthenticated command execution in the evaluation web UI (fixed in `f4d9e21`).
