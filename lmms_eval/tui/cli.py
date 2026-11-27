@@ -72,7 +72,7 @@ def main() -> int:
             "uvicorn",
             "lmms_eval.tui.server:app",
             "--host",
-            "0.0.0.0",
+            "127.0.0.1",
             "--port",
             str(port),
         ],

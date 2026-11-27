@@ -36,7 +36,7 @@ This starts the server on http://localhost:8000 and opens your browser.
 
 ```bash
 # Start server only
-uv run uvicorn lmms_eval.tui.server:app --host 0.0.0.0 --port 8000
+uv run uvicorn lmms_eval.tui.server:app --host 127.0.0.1 --port 8000
 
 # Then open http://localhost:8000 in your browser
 ```
