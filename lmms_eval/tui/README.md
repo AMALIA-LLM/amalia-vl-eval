@@ -30,15 +30,15 @@ npm run build
 uv run lmms-eval-ui
 ```
 
-This starts the server on http://localhost:8000 and opens your browser.
+This starts the server on http://localhost:8000 and opens your browser with an access link (`http://localhost:8000/?token=...`). The link is also printed in the terminal; open it again if you close the browser.
 
 ### Manual Startup
 
 ```bash
-# Start server only
+# Start server only (prints a generated access token on startup)
 uv run uvicorn lmms_eval.tui.server:app --host 127.0.0.1 --port 8000
 
-# Then open http://localhost:8000 in your browser
+# Then open http://localhost:8000/?token=<token> in your browser
 ```
 
 ### Custom Port
@@ -54,6 +54,10 @@ The TUI is a trusted-network tool. Its default browser origins are `http://local
 ```bash
 LMMS_EVAL_TUI_ALLOWED_ORIGINS=https://tui.internal.example uv run lmms-eval-ui
 ```
+
+Every request must carry a per-server access token, so other users on the same machine cannot use your running UI. The token is generated randomly at startup, or read from `LMMS_EVAL_TUI_TOKEN` (at least 32 characters) if set. Opening `/?token=<token>` once stores it in an `HttpOnly`, `SameSite=Strict` cookie and removes it from the URL; scripts can send `Authorization: Bearer <token>` instead. Treat the access link like a password.
+
+The server listens on `127.0.0.1` only. To use a UI running on a remote machine, forward the port over SSH (`ssh -L 8000:localhost:8000 <host>`) and open the printed access link locally.
 
 The UI does not run request-provided shell setup or environment variables. Configure model credentials, dataset roots, and other environment values in the process that starts the TUI server.
 
@@ -106,7 +110,8 @@ lmms_eval/tui/
 For frontend development with hot reload:
 
 ```bash
-# Terminal 1: Start backend server
+# Terminal 1: Start backend server with a known token
+export LMMS_EVAL_TUI_TOKEN=$(python -c "import secrets; print(secrets.token_urlsafe(32))")
 uv run uvicorn lmms_eval.tui.server:app --port 8000
 
 # Terminal 2: Start Vite dev server
@@ -114,4 +119,4 @@ cd lmms_eval/tui/web
 npm run dev
 ```
 
-Then open http://localhost:5173 (Vite proxies API requests to :8000)
+Then open http://localhost:8000/?token=$LMMS_EVAL_TUI_TOKEN once to store the access cookie, and use http://localhost:5173 (Vite proxies API requests to :8000)

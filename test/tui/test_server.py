@@ -12,11 +12,17 @@ def _request(
     *,
     headers: dict[str, str] | None = None,
     json: dict | None = None,
+    authenticated: bool = True,
+    cookies: dict[str, str] | None = None,
 ) -> httpx.Response:
+    request_headers = dict(headers or {})
+    if authenticated:
+        request_headers.setdefault("Authorization", f"Bearer {server._TUI_TOKEN}")
+
     async def send() -> httpx.Response:
         transport = httpx.ASGITransport(app=server.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://tui.test") as client:
-            return await client.request(method, path, headers=headers, json=json)
+        async with httpx.AsyncClient(transport=transport, base_url="http://tui.test", cookies=cookies) as client:
+            return await client.request(method, path, headers=request_headers, json=json)
 
     return asyncio.run(send())
 
@@ -203,3 +209,150 @@ def test_stream_launches_hostile_values_as_structured_argv(monkeypatch):
         "start_new_session": True,
         "cwd": server.get_repo_root() or None,
     }
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/"),
+        ("GET", "/health"),
+        ("GET", "/logs/runs"),
+        ("POST", "/eval/preview"),
+        ("POST", "/eval/start"),
+        ("POST", "/eval/some-job/stop"),
+    ],
+)
+def test_requests_without_token_are_rejected(method, path):
+    payload = {"model": "dummy", "tasks": ["mme"]} if method == "POST" else None
+
+    response = _request(method, path, json=payload, authenticated=False)
+
+    assert response.status_code == 401
+    assert "access token" in response.json()["detail"]
+
+
+def test_wrong_bearer_token_is_rejected():
+    response = _request("GET", "/health", headers={"Authorization": "Bearer not-the-token"})
+
+    assert response.status_code == 401
+
+
+def test_wrong_token_cookie_is_rejected():
+    response = _request("GET", "/health", authenticated=False, cookies={server.TUI_TOKEN_COOKIE: "not-the-token"})
+
+    assert response.status_code == 401
+
+
+def test_unauthenticated_request_cannot_start_job():
+    jobs_before = dict(server._jobs)
+
+    response = _request("POST", "/eval/start", json={"model": "dummy", "tasks": ["mme"]}, authenticated=False)
+
+    assert response.status_code == 401
+    assert server._jobs == jobs_before
+
+
+def test_valid_bearer_token_is_accepted():
+    response = _request("POST", "/eval/preview", json={"model": "dummy", "tasks": ["mme"]})
+
+    assert response.status_code == 200
+
+
+def test_valid_token_cookie_is_accepted():
+    response = _request(
+        "POST",
+        "/eval/preview",
+        json={"model": "dummy", "tasks": ["mme"]},
+        authenticated=False,
+        cookies={server.TUI_TOKEN_COOKIE: server._TUI_TOKEN},
+    )
+
+    assert response.status_code == 200
+
+
+def test_query_token_sets_strict_httponly_cookie_and_strips_token():
+    response = _request("GET", f"/logs?token={server._TUI_TOKEN}&tab=runs", authenticated=False)
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/logs?tab=runs"
+    set_cookie = response.headers["set-cookie"]
+    assert set_cookie.startswith(f"{server.TUI_TOKEN_COOKIE}={server._TUI_TOKEN};")
+    assert "HttpOnly" in set_cookie
+    assert "SameSite=strict" in set_cookie
+    assert "Path=/" in set_cookie
+
+
+def test_query_token_redirect_cannot_leave_the_server():
+    response = _request("GET", f"//attacker.invalid/?token={server._TUI_TOKEN}", authenticated=False)
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/"
+
+
+def test_invalid_query_token_is_rejected_without_cookie():
+    response = _request("GET", "/?token=not-the-token", authenticated=False)
+
+    assert response.status_code == 401
+    assert "set-cookie" not in response.headers
+
+
+def test_preflight_does_not_require_token():
+    response = _request(
+        "OPTIONS",
+        "/eval/preview",
+        headers={"Origin": "http://localhost:5173", "Access-Control-Request-Method": "POST"},
+        authenticated=False,
+    )
+
+    assert response.status_code == 200
+
+
+def test_generated_token_is_long_and_random(monkeypatch):
+    monkeypatch.delenv(server.TUI_TOKEN_ENV, raising=False)
+
+    first = server._tui_access_token()
+    second = server._tui_access_token()
+
+    assert len(first) >= 32
+    assert first != second
+
+
+def test_token_from_environment_is_used(monkeypatch):
+    token = "x" * 40
+    monkeypatch.setenv(server.TUI_TOKEN_ENV, token)
+
+    assert server._tui_access_token() == token
+
+
+def test_short_token_from_environment_fails_closed(monkeypatch):
+    monkeypatch.setenv(server.TUI_TOKEN_ENV, "short")
+
+    with pytest.raises(RuntimeError, match=server.TUI_TOKEN_ENV):
+        server._tui_access_token()
+
+
+def test_cli_passes_token_via_environment_not_argv(monkeypatch):
+    from lmms_eval.tui import cli
+
+    monkeypatch.delenv(cli.TUI_TOKEN_ENV, raising=False)
+    captured: dict[str, object] = {}
+
+    class FakePopen:
+        def __init__(self, argv, env=None):
+            captured["argv"] = argv
+            captured["env"] = env
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(cli, "check_web_built", lambda: True)
+    monkeypatch.setattr(cli.subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(cli.webbrowser, "open", lambda url: captured.setdefault("url", url))
+
+    assert cli.main() == 0
+
+    token = captured["env"][cli.TUI_TOKEN_ENV]
+    assert len(token) >= 32
+    assert not any(token in arg for arg in captured["argv"])
+    assert captured["url"] == f"http://localhost:8000/?token={token}"
+    assert captured["argv"][captured["argv"].index("--host") + 1] == "127.0.0.1"

@@ -5,12 +5,14 @@ LMMs-Eval Web UI Server - FastAPI backend with static file serving.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import io
 import json
 import mimetypes
 import os
 import platform
 import re
+import secrets
 import shlex
 import signal
 import socket
@@ -20,12 +22,12 @@ import uuid
 from importlib.metadata import version as pkg_version
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit
 
 import yaml
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -82,6 +84,80 @@ app.add_middleware(
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["Content-Type"],
 )
+
+
+TUI_TOKEN_ENV = "LMMS_EVAL_TUI_TOKEN"
+TUI_TOKEN_COOKIE = "lmms_eval_tui_token"
+TUI_TOKEN_QUERY = "token"
+_MIN_TUI_TOKEN_LENGTH = 32
+
+
+def _tui_access_token() -> str:
+    """Return the access token from the environment, or generate a random one."""
+    token = os.environ.get(TUI_TOKEN_ENV, "").strip()
+    if not token:
+        return secrets.token_urlsafe(32)
+    if len(token) < _MIN_TUI_TOKEN_LENGTH:
+        raise RuntimeError(f"{TUI_TOKEN_ENV} must be at least {_MIN_TUI_TOKEN_LENGTH} characters long")
+    return token
+
+
+_TUI_TOKEN_FROM_ENV = bool(os.environ.get(TUI_TOKEN_ENV, "").strip())
+_TUI_TOKEN = _tui_access_token()
+
+if not _TUI_TOKEN_FROM_ENV:
+    print(
+        f"LMMs-Eval Web UI access token: {_TUI_TOKEN}\nOpen the UI with ?{TUI_TOKEN_QUERY}=<token> appended to the server URL, e.g. http://localhost:8000/?{TUI_TOKEN_QUERY}={_TUI_TOKEN}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def _token_matches(candidate: str | None) -> bool:
+    if not candidate:
+        return False
+    return hmac.compare_digest(candidate.encode("utf-8"), _TUI_TOKEN.encode("utf-8"))
+
+
+def _request_has_valid_token(request: Request) -> bool:
+    if _token_matches(request.cookies.get(TUI_TOKEN_COOKIE)):
+        return True
+    authorization = request.headers.get("authorization", "")
+    scheme, _, credentials = authorization.partition(" ")
+    return scheme.lower() == "bearer" and _token_matches(credentials.strip())
+
+
+@app.middleware("http")
+async def require_access_token(request: Request, call_next):
+    """Require the per-server access token on every request.
+
+    A browser opens the UI once with ``?token=<token>``; the server then stores
+    the token in an HttpOnly, SameSite=Strict cookie and redirects to the same
+    URL without it. Non-browser clients may send ``Authorization: Bearer <token>``.
+    """
+    is_preflight = request.method == "OPTIONS" and "access-control-request-method" in request.headers
+    if is_preflight:
+        return await call_next(request)
+
+    query_token = request.query_params.get(TUI_TOKEN_QUERY)
+    if query_token is not None and request.method == "GET":
+        if not _token_matches(query_token):
+            return JSONResponse(status_code=401, content={"detail": "Invalid access token"})
+        remaining = [(key, value) for key, value in request.query_params.multi_items() if key != TUI_TOKEN_QUERY]
+        path = request.url.path
+        if not path.startswith("/") or path.startswith("//"):
+            path = "/"
+        target = f"{path}?{urlencode(remaining)}" if remaining else path
+        response = RedirectResponse(target, status_code=303)
+        response.set_cookie(TUI_TOKEN_COOKIE, _TUI_TOKEN, httponly=True, samesite="strict", path="/")
+        return response
+
+    if not _request_has_valid_token(request):
+        return JSONResponse(
+            status_code=401,
+            content={"detail": "Missing or invalid access token. Open the Web UI using the URL printed when the server started."},
+        )
+    return await call_next(request)
 
 
 @app.middleware("http")
